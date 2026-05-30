@@ -23,6 +23,7 @@ OPENROUTER_DEFAULT_BASE = "https://openrouter.ai/api/v1"
 LMSTUDIO_DEFAULT_BASE = "http://localhost:1234/v1"
 LLAMACPP_DEFAULT_BASE = "http://localhost:8080/v1"
 OLLAMA_DEFAULT_BASE = "http://localhost:11434"
+GITHUB_COPILOT_DEFAULT_BASE = "https://api.githubcopilot.com"
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +124,20 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         default_base_url=WAFER_DEFAULT_BASE,
         proxy_attr="wafer_proxy",
         capabilities=("chat", "streaming", "tools", "thinking", "native_anthropic"),
+    ),
+    "github_copilot": ProviderDescriptor(
+        provider_id="github_copilot",
+        transport_type="openai_chat",
+        # Auth is OAuth device flow — not a static credential. The provider
+        # mints short-lived tokens at request time from a persisted GitHub
+        # OAuth token; see ``providers/github_copilot/auth.py``.
+        credential_env=None,
+        credential_url="https://github.com/settings/copilot",
+        credential_attr=None,
+        static_credential=None,
+        default_base_url=GITHUB_COPILOT_DEFAULT_BASE,
+        proxy_attr="github_copilot_proxy",
+        capabilities=("chat", "streaming", "tools"),
     ),
 }
 

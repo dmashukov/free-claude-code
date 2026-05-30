@@ -5,11 +5,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from dotenv import dotenv_values
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .constants import HTTP_CONNECT_TIMEOUT_DEFAULT
 from .nim import NimSettings
@@ -162,6 +162,33 @@ class Settings(BaseSettings):
     model_sonnet: str | None = Field(default=None, validation_alias="MODEL_SONNET")
     model_haiku: str | None = Field(default=None, validation_alias="MODEL_HAIKU")
 
+    # ==================== Context-overflow fallback ====================
+    # Map a configured ``provider/model`` to a larger-context ``provider/model``
+    # to escalate to when the prompt exceeds the upstream limit. Engaged by:
+    #   1. preflight: when our own ``get_token_count`` estimate exceeds
+    #      ``MODEL_CONTEXT_WINDOW_LIMITS[origin]`` we route to the fallback
+    #      *before* the upstream request is issued, AND
+    #   2. on-error: when the upstream returns ``BadRequestError`` with
+    #      ``code=model_max_prompt_tokens_exceeded`` (or a "exceeds the limit"
+    #      message), the streaming layer transparently retries once with
+    #      ``body["model"]`` swapped to the fallback. The deferred
+    #      ``message_start`` SSE event is emitted with the new model id.
+    # Format: ``origin1=fallback1,origin2=fallback2`` (provider prefix required
+    # on both sides). Unknown origins are passed through unchanged. Example:
+    #   MODEL_CONTEXT_OVERFLOW_FALLBACKS=github_copilot/claude-opus-4.7-xhigh=github_copilot/claude-opus-4.7-max
+    model_context_overflow_fallbacks: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict,
+        validation_alias="MODEL_CONTEXT_OVERFLOW_FALLBACKS",
+    )
+    # Map a ``provider/model`` to its prompt-token context window. Drives the
+    # preflight escalation in ``api.services``; absent entries skip preflight
+    # and rely solely on the on-error retry. Example:
+    #   MODEL_CONTEXT_WINDOW_LIMITS=github_copilot/claude-opus-4.7-xhigh=168000
+    model_context_window_limits: Annotated[dict[str, int], NoDecode] = Field(
+        default_factory=dict,
+        validation_alias="MODEL_CONTEXT_WINDOW_LIMITS",
+    )
+
     # ==================== Per-Provider Proxy ====================
     nvidia_nim_proxy: str = Field(default="", validation_alias="NVIDIA_NIM_PROXY")
     open_router_proxy: str = Field(default="", validation_alias="OPENROUTER_PROXY")
@@ -169,6 +196,15 @@ class Settings(BaseSettings):
     llamacpp_proxy: str = Field(default="", validation_alias="LLAMACPP_PROXY")
     kimi_proxy: str = Field(default="", validation_alias="KIMI_PROXY")
     wafer_proxy: str = Field(default="", validation_alias="WAFER_PROXY")
+    github_copilot_proxy: str = Field(
+        default="", validation_alias="GITHUB_COPILOT_PROXY"
+    )
+
+    # ==================== GitHub Copilot Config ====================
+    # OAuth device-flow client_id (Bring Your Own — see README).
+    github_copilot_client_id: str = Field(
+        default="", validation_alias="FCC_COPILOT_CLIENT_ID"
+    )
 
     # ==================== Provider Rate Limiting ====================
     provider_rate_limit: int = Field(default=40, validation_alias="PROVIDER_RATE_LIMIT")
@@ -408,6 +444,103 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid provider: '{provider}'. Supported: {supported}")
         return v
 
+    @field_validator("model_context_overflow_fallbacks", mode="before")
+    @classmethod
+    def parse_context_overflow_fallbacks(cls, v: Any) -> Any:
+        """Parse ``a=b,c=d`` into a dict with provider-prefixed model refs.
+
+        Empty / blank inputs yield an empty mapping; pre-parsed dicts pass
+        through. Each side of ``=`` must be ``provider/model`` and use a
+        registered provider id, matching the format enforced for ``MODEL`` /
+        ``MODEL_OPUS`` etc. Validation surfaces the bad pair so misconfigured
+        ``.env`` files fail at startup rather than during the first overflow.
+        """
+        if v is None or v == "":
+            return {}
+        if isinstance(v, dict):
+            parsed = v
+        elif isinstance(v, str):
+            parsed = {}
+            for pair in v.split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                if "=" not in pair:
+                    raise ValueError(
+                        f"MODEL_CONTEXT_OVERFLOW_FALLBACKS entry {pair!r} must use "
+                        "'origin=fallback' syntax"
+                    )
+                origin, fallback = pair.split("=", 1)
+                parsed[origin.strip()] = fallback.strip()
+        else:
+            raise ValueError(
+                "MODEL_CONTEXT_OVERFLOW_FALLBACKS must be a string or mapping"
+            )
+        for origin, fallback in parsed.items():
+            for label, ref in (("origin", origin), ("fallback", fallback)):
+                if "/" not in ref:
+                    raise ValueError(
+                        f"MODEL_CONTEXT_OVERFLOW_FALLBACKS {label} {ref!r} must use "
+                        "'provider/model' format"
+                    )
+                provider = ref.split("/", 1)[0]
+                if provider not in SUPPORTED_PROVIDER_IDS:
+                    supported = ", ".join(f"'{p}'" for p in SUPPORTED_PROVIDER_IDS)
+                    raise ValueError(
+                        f"MODEL_CONTEXT_OVERFLOW_FALLBACKS {label} {ref!r} uses "
+                        f"unknown provider '{provider}'. Supported: {supported}"
+                    )
+        return parsed
+
+    @field_validator("model_context_window_limits", mode="before")
+    @classmethod
+    def parse_context_window_limits(cls, v: Any) -> Any:
+        """Parse ``provider/model=N,...`` into a ``{ref: int}`` mapping.
+
+        Used by preflight escalation. Negative or non-integer values are
+        rejected at startup so the streaming hot path stays branch-free.
+        """
+        if v is None or v == "":
+            return {}
+        if isinstance(v, dict):
+            parsed_raw: dict[str, Any] = dict(v)
+        elif isinstance(v, str):
+            parsed_raw = {}
+            for pair in v.split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                if "=" not in pair:
+                    raise ValueError(
+                        f"MODEL_CONTEXT_WINDOW_LIMITS entry {pair!r} must use "
+                        "'provider/model=N' syntax"
+                    )
+                ref, limit_text = pair.split("=", 1)
+                parsed_raw[ref.strip()] = limit_text.strip()
+        else:
+            raise ValueError("MODEL_CONTEXT_WINDOW_LIMITS must be a string or mapping")
+        parsed: dict[str, int] = {}
+        for ref, limit_value in parsed_raw.items():
+            if "/" not in ref:
+                raise ValueError(
+                    f"MODEL_CONTEXT_WINDOW_LIMITS key {ref!r} must use "
+                    "'provider/model' format"
+                )
+            try:
+                limit_int = int(limit_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"MODEL_CONTEXT_WINDOW_LIMITS value for {ref!r} must be an "
+                    f"integer (got {limit_value!r})"
+                ) from exc
+            if limit_int <= 0:
+                raise ValueError(
+                    f"MODEL_CONTEXT_WINDOW_LIMITS value for {ref!r} must be > 0 "
+                    f"(got {limit_int})"
+                )
+            parsed[ref] = limit_int
+        return parsed
+
     @model_validator(mode="after")
     def check_nvidia_nim_api_key(self) -> Settings:
         if (
@@ -494,6 +627,20 @@ class Settings(BaseSettings):
         if "sonnet" in name_lower and self.enable_sonnet_thinking is not None:
             return self.enable_sonnet_thinking
         return self.enable_model_thinking
+
+    def context_overflow_fallback_for(self, model_ref: str) -> str | None:
+        """Return the configured fallback ``provider/model`` for ``model_ref``.
+
+        ``model_ref`` is the resolved provider-prefixed string used in
+        ``MODEL_CONTEXT_OVERFLOW_FALLBACKS`` keys (e.g.
+        ``github_copilot/claude-opus-4.7-xhigh``). Returns ``None`` when no
+        fallback is configured, so callers can short-circuit.
+        """
+        return self.model_context_overflow_fallbacks.get(model_ref)
+
+    def context_window_limit_for(self, model_ref: str) -> int | None:
+        """Return the configured prompt-token limit for ``model_ref`` or ``None``."""
+        return self.model_context_window_limits.get(model_ref)
 
     def web_fetch_allowed_scheme_set(self) -> frozenset[str]:
         """Return normalized schemes allowed for web_fetch."""

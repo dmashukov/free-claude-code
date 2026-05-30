@@ -8,6 +8,7 @@ from config.nim import NimSettings
 from config.provider_ids import SUPPORTED_PROVIDER_IDS
 from providers.deepseek import DeepSeekProvider
 from providers.exceptions import UnknownProviderTypeError
+from providers.github_copilot import GitHubCopilotProvider
 from providers.llamacpp import LlamaCppProvider
 from providers.lmstudio import LMStudioProvider
 from providers.nvidia_nim import NvidiaNimProvider
@@ -16,6 +17,7 @@ from providers.open_router import OpenRouterProvider
 from providers.registry import (
     PROVIDER_DESCRIPTORS,
     ProviderRegistry,
+    _model_list_provider_ids_for_settings,
     create_provider,
 )
 from providers.wafer import WaferProvider
@@ -38,6 +40,8 @@ def _make_settings(**overrides):
     mock.llamacpp_proxy = ""
     mock.kimi_proxy = ""
     mock.wafer_proxy = ""
+    mock.github_copilot_proxy = ""
+    mock.github_copilot_client_id = ""
     mock.provider_rate_limit = 40
     mock.provider_rate_window = 60
     mock.provider_max_concurrency = 5
@@ -99,6 +103,7 @@ def test_create_provider_instantiates_each_builtin():
         "llamacpp": LlamaCppProvider,
         "ollama": OllamaProvider,
         "wafer": WaferProvider,
+        "github_copilot": GitHubCopilotProvider,
     }
 
     with (
@@ -107,6 +112,55 @@ def test_create_provider_instantiates_each_builtin():
     ):
         for provider_id, provider_cls in cases.items():
             assert isinstance(create_provider(provider_id, settings), provider_cls)
+
+
+def test_oauth_provider_discovery_only_when_referenced():
+    """OAuth providers (no static_credential, no credential_env) must be
+    included in model discovery only when explicitly referenced via
+    MODEL/MODEL_*. Otherwise an unconfigured login would block startup with
+    AuthenticationError."""
+    settings_unreferenced = _make_settings()
+    # Default model is nvidia_nim/...; github_copilot must be filtered out.
+    settings_unreferenced.configured_chat_model_refs = MagicMock(return_value=())
+    assert "github_copilot" not in _model_list_provider_ids_for_settings(
+        settings_unreferenced
+    )
+
+    settings_referenced = _make_settings(model="github_copilot/gpt-4o")
+    referenced_ref = MagicMock()
+    referenced_ref.provider_id = "github_copilot"
+    settings_referenced.configured_chat_model_refs = MagicMock(
+        return_value=(referenced_ref,)
+    )
+    assert "github_copilot" in _model_list_provider_ids_for_settings(
+        settings_referenced
+    )
+
+
+@pytest.mark.asyncio
+async def test_github_copilot_resolve_request_headers_uses_oauth_bearer():
+    """The OAuth provider must inject a fresh Copilot bearer per request via
+    the OpenAIChatTransport._resolve_request_headers hook (placeholder
+    api_key on the AsyncOpenAI client must be overridden)."""
+    settings = _make_settings()
+    with (
+        patch("providers.openai_compat.AsyncOpenAI"),
+        patch("httpx.AsyncClient"),
+    ):
+        provider = create_provider("github_copilot", settings)
+
+    assert isinstance(provider, GitHubCopilotProvider)
+    with patch.object(
+        provider._token_store,
+        "get_copilot_bearer",
+        AsyncMock(return_value="copilot-xyz"),
+    ):
+        headers = await provider._resolve_request_headers()
+    assert headers is not None
+    assert headers["Authorization"] == "Bearer copilot-xyz"
+    # Editor identification headers must be present too.
+    assert "Editor-Version" in headers
+    assert "Copilot-Integration-Id" in headers
 
 
 def test_provider_registry_caches_by_provider_id():

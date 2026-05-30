@@ -58,3 +58,10 @@ def init() -> None:
     print(
         "Edit it to set your API keys and model preferences, then run: free-claude-code"
     )
+
+
+def copilot_login() -> None:
+    """Run the GitHub OAuth device flow for Copilot (registered as `fcc-copilot-login`)."""
+    from cli.copilot_login import main
+
+    main()

@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config.constants import HTTP_CONNECT_TIMEOUT_DEFAULT
 from providers.model_listing import ProviderModelInfo, model_infos_from_ids
@@ -29,6 +29,14 @@ class ProviderConfig(BaseModel):
     proxy: str = ""
     log_raw_sse_events: bool = False
     log_api_error_tracebacks: bool = False
+    # Map a model id (the bare ``body["model"]`` value sent upstream) to a
+    # larger-context model id to swap to when the upstream returns a
+    # context-overflow ``BadRequestError``. Only consulted by the streaming
+    # transports; ``api.services`` handles the preflight escalation. Provider
+    # prefixes are stripped before storing here so a config entry of
+    # ``github_copilot/claude-opus-4.7-xhigh=github_copilot/claude-opus-4.7-max``
+    # becomes ``{"claude-opus-4.7-xhigh": "claude-opus-4.7-max"}``.
+    context_overflow_fallback_models: dict[str, str] = Field(default_factory=dict)
 
 
 class BaseProvider(ABC):

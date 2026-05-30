@@ -137,13 +137,27 @@ class ClaudeProxyService:
                 return optimized
             logger.debug("No optimization matched, routing to provider")
 
+            request_id = f"req_{uuid.uuid4().hex[:12]}"
+            input_tokens = self._token_counter(
+                routed.request.messages, routed.request.system, routed.request.tools
+            )
+
+            # Preflight context-overflow escalation: when our own token estimate
+            # already exceeds the configured limit for this resolved model, swap
+            # to the configured fallback BEFORE issuing the upstream request.
+            # The on-error retry inside the provider streaming layer is the
+            # safety net for cases where our estimate underreports the upstream
+            # tokenizer.
+            routed = self._maybe_escalate_for_context_overflow(
+                routed, input_tokens=input_tokens, request_id=request_id
+            )
+
             provider = self._provider_getter(routed.resolved.provider_id)
             provider.preflight_stream(
                 routed.request,
                 thinking_enabled=routed.resolved.thinking_enabled,
             )
 
-            request_id = f"req_{uuid.uuid4().hex[:12]}"
             logger.info(
                 "API_REQUEST: request_id={} model={} messages={}",
                 request_id,
@@ -155,9 +169,6 @@ class ClaudeProxyService:
                     "FULL_PAYLOAD [{}]: {}", request_id, routed.request.model_dump()
                 )
 
-            input_tokens = self._token_counter(
-                routed.request.messages, routed.request.system, routed.request.tools
-            )
             return anthropic_sse_streaming_response(
                 provider.stream_response(
                     routed.request,
@@ -177,6 +188,62 @@ class ClaudeProxyService:
                 status_code=_http_status_for_unexpected_service_exception(e),
                 detail=get_user_facing_error_message(e),
             ) from e
+
+    def _maybe_escalate_for_context_overflow(
+        self,
+        routed: Any,
+        *,
+        input_tokens: int,
+        request_id: str,
+    ) -> Any:
+        """Reroute to the configured fallback model when our token estimate exceeds the limit.
+
+        Uses ``Settings.context_overflow_fallback_for`` /
+        ``context_window_limit_for`` keyed by the *resolved* ``provider/model``
+        ref the user configured (e.g. ``github_copilot/claude-opus-4.7-xhigh``)
+        so the swap is generic across providers. The swap is only performed
+        when both a limit AND a fallback are configured AND the estimate
+        actually exceeds the limit; otherwise the original routing is returned
+        unchanged. Falls back silently if the fallback is not registered with
+        the model router (e.g. typo'd provider id).
+        """
+        origin_ref = routed.resolved.provider_model_ref
+        limit = self._settings.context_window_limit_for(origin_ref)
+        if limit is None or input_tokens <= limit:
+            return routed
+        fallback_ref = self._settings.context_overflow_fallback_for(origin_ref)
+        if fallback_ref is None or fallback_ref == origin_ref:
+            return routed
+
+        try:
+            fallback_resolved = self._model_router.resolve(fallback_ref)
+        except Exception as exc:  # pragma: no cover - defensive guard
+            logger.warning(
+                "CONTEXT_OVERFLOW_PREFLIGHT: request_id={} could not resolve "
+                "fallback {!r} for {!r}: {}",
+                request_id,
+                fallback_ref,
+                origin_ref,
+                type(exc).__name__,
+            )
+            return routed
+
+        logger.info(
+            "CONTEXT_OVERFLOW_PREFLIGHT: request_id={} estimate={} > limit={} for "
+            "model={!r} -> escalating to {!r} (provider={})",
+            request_id,
+            input_tokens,
+            limit,
+            origin_ref,
+            fallback_ref,
+            fallback_resolved.provider_id,
+        )
+
+        new_request = routed.request.model_copy(deep=True)
+        new_request.model = fallback_resolved.provider_model
+        # Preserve the original thinking decision unless the fallback's own
+        # config overrides it (mirrors ``ModelRouter.resolve_messages_request``).
+        return type(routed)(request=new_request, resolved=fallback_resolved)
 
     def count_tokens(self, request_data: TokenCountRequest) -> TokenCountResponse:
         """Count tokens for a request after applying configured model routing."""

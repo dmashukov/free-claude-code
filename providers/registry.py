@@ -80,6 +80,12 @@ def _create_wafer(config: ProviderConfig, _settings: Settings) -> BaseProvider:
     return WaferProvider(config)
 
 
+def _create_github_copilot(config: ProviderConfig, _settings: Settings) -> BaseProvider:
+    from providers.github_copilot import GitHubCopilotProvider
+
+    return GitHubCopilotProvider(config)
+
+
 PROVIDER_FACTORIES: dict[str, ProviderFactory] = {
     "nvidia_nim": _create_nvidia_nim,
     "open_router": _create_open_router,
@@ -89,6 +95,7 @@ PROVIDER_FACTORIES: dict[str, ProviderFactory] = {
     "ollama": _create_ollama,
     "kimi": _create_kimi,
     "wafer": _create_wafer,
+    "github_copilot": _create_github_copilot,
 }
 
 if set(PROVIDER_DESCRIPTORS) != set(SUPPORTED_PROVIDER_IDS) or set(
@@ -149,7 +156,36 @@ def build_provider_config(
         proxy=proxy,
         log_raw_sse_events=settings.log_raw_sse_events,
         log_api_error_tracebacks=settings.log_api_error_tracebacks,
+        context_overflow_fallback_models=_provider_overflow_fallback_map(
+            descriptor.provider_id, settings
+        ),
     )
+
+
+def _provider_overflow_fallback_map(
+    provider_id: str, settings: Settings
+) -> dict[str, str]:
+    """Filter ``MODEL_CONTEXT_OVERFLOW_FALLBACKS`` to entries for this provider.
+
+    The streaming layer keys lookups by the bare upstream ``body["model"]``
+    string (no ``provider/`` prefix), so we strip the prefix here. Cross-provider
+    fallbacks (e.g. github_copilot/X -> open_router/Y) are intentionally NOT
+    plumbed through this map: they would require swapping the provider
+    instance mid-stream, which the on-error retry path cannot do safely. Such
+    cross-provider escalations are still honoured by the preflight escalation
+    in :class:`api.services.ClaudeProxyService` because that runs *before*
+    provider selection.
+    """
+    fallback_map: dict[str, str] = {}
+    for origin, fallback in settings.model_context_overflow_fallbacks.items():
+        origin_provider, _, origin_model = origin.partition("/")
+        fallback_provider, _, fallback_model = fallback.partition("/")
+        if origin_provider != provider_id or fallback_provider != provider_id:
+            continue
+        if not origin_model or not fallback_model:
+            continue
+        fallback_map[origin_model] = fallback_model
+    return fallback_map
 
 
 def create_provider(provider_id: str, settings: Settings) -> BaseProvider:
@@ -215,10 +251,15 @@ def _model_list_provider_ids_for_settings(settings: Settings) -> tuple[str, ...]
             if provider_id in referenced_provider_ids:
                 provider_ids.append(provider_id)
             continue
-        if (
-            descriptor.credential_env is not None
-            and _credential_for(descriptor, settings).strip()
-        ):
+        if descriptor.credential_env is None:
+            # OAuth/dynamic-credential providers (e.g. github_copilot) carry no
+            # static env-var key. Discover them only when the user actually
+            # references them via MODEL/MODEL_*; otherwise an unconfigured login
+            # would block startup with an AuthenticationError.
+            if provider_id in referenced_provider_ids:
+                provider_ids.append(provider_id)
+            continue
+        if _credential_for(descriptor, settings).strip():
             provider_ids.append(provider_id)
     return tuple(provider_ids)
 

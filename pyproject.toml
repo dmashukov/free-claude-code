@@ -27,6 +27,7 @@ dependencies = [
 [project.scripts]
 free-claude-code = "cli.entrypoints:serve"
 fcc-init = "cli.entrypoints:init"
+fcc-copilot-login = "cli.entrypoints:copilot_login"
 
 [project.optional-dependencies]
 voice = [

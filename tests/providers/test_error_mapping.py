@@ -123,12 +123,63 @@ def test_append_request_id_suffix():
     assert message == "Provider request failed. (request_id=req_abc123)"
 
 
-def test_user_facing_message_bad_request_prefers_mapped_text_over_sdk_string():
-    """BadRequestError should map to stable wording even when str(exc) is non-empty."""
+def test_user_facing_message_bad_request_includes_upstream_detail():
+    """BadRequestError surfaces the upstream ``error.message`` (and ``code``) so
+    actionable failures (context-window overflow, etc.) reach the user instead
+    of being collapsed to a generic string. The detail comes from the parsed
+    error body, not from the noisy ``str(exc)`` ``"Error code: 400 - {...}"``.
+    """
     exc = _make_openai_error(
-        openai.BadRequestError, message="leaky-upstream-detail", status_code=400
+        openai.BadRequestError,
+        message="prompt token count of 168250 exceeds the limit of 168000",
+        status_code=400,
     )
+    # ``_make_openai_error`` builds the body without an explicit ``code``.
+    assert get_user_facing_error_message(exc) == (
+        "Invalid request sent to provider: "
+        "prompt token count of 168250 exceeds the limit of 168000"
+    )
+
+
+def test_user_facing_message_bad_request_includes_code_when_present():
+    """When the upstream body carries an ``error.code`` field, append it as a hint."""
+    response = Response(status_code=400, request=Request("POST", "http://test"))
+    body = {
+        "error": {
+            "message": "prompt token count of 168250 exceeds the limit of 168000",
+            "code": "model_max_prompt_tokens_exceeded",
+        }
+    }
+    exc = openai.BadRequestError("ignored", response=response, body=body)
+    assert get_user_facing_error_message(exc) == (
+        "Invalid request sent to provider: "
+        "prompt token count of 168250 exceeds the limit of 168000 "
+        "(code=model_max_prompt_tokens_exceeded)"
+    )
+
+
+def test_user_facing_message_bad_request_falls_back_when_body_missing():
+    """If the SDK exception has no parseable body, keep the stable canned wording."""
+    response = Response(status_code=400, request=Request("POST", "http://test"))
+    exc = openai.BadRequestError("ignored", response=response, body=None)
     assert get_user_facing_error_message(exc) == "Invalid request sent to provider."
+
+
+def test_invalid_request_error_passthrough_preserves_enriched_detail():
+    """Re-formatting an already-enriched ``InvalidRequestError`` is idempotent.
+
+    ``map_error`` wraps the upstream message into ``InvalidRequestError(message=...)``;
+    ``user_visible_message_for_mapped_provider_error`` then re-runs
+    ``get_user_facing_error_message`` on the wrapped error and must not strip the
+    detail back down to the canned string.
+    """
+    enriched = (
+        "Invalid request sent to provider: "
+        "prompt token count of 168250 exceeds the limit of 168000 "
+        "(code=model_max_prompt_tokens_exceeded)"
+    )
+    wrapped = InvalidRequestError(enriched, raw_error="upstream-blob")
+    assert get_user_facing_error_message(wrapped) == enriched
 
 
 def test_format_user_error_preview_truncates():

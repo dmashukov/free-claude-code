@@ -11,6 +11,22 @@ def test_messages_request_parses_without_model_mapping_side_effects():
     assert request.model == "claude-3-opus"
 
 
+def test_messages_request_accepts_mid_conversation_system_message():
+    """Opus 4.8+ inserts role:system into the messages array; it must validate."""
+    request = MessagesRequest.model_validate(
+        {
+            "model": "claude-opus-4.8",
+            "max_tokens": 100,
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "system", "content": "Updated instructions."},
+            ],
+        }
+    )
+
+    assert request.messages[1].role == "system"
+
+
 def test_messages_request_ignores_internal_routing_fields_when_supplied():
     request = MessagesRequest.model_validate(
         {

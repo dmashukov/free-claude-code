@@ -23,6 +23,29 @@ class ReasoningReplayMode(StrEnum):
     REASONING_CONTENT = "reasoning_content"
 
 
+class ImageHandlingMode(StrEnum):
+    """How user-message Anthropic image blocks are translated for OpenAI chat."""
+
+    REJECT = "reject"
+    CONVERT = "convert"
+
+
+def _anthropic_image_to_openai_url(block: Any) -> str:
+    """Translate an Anthropic ``image`` block source to an OpenAI ``image_url`` value."""
+    source = get_block_attr(block, "source")
+    source_type = get_block_attr(source, "type") if source is not None else None
+    if source_type == "base64":
+        media_type = get_block_attr(source, "media_type") or "image/png"
+        data = get_block_attr(source, "data") or ""
+        return f"data:{media_type};base64,{data}"
+    if source_type == "url":
+        return str(get_block_attr(source, "url") or "")
+    raise OpenAIConversionError(
+        f"Unsupported Anthropic image source type: {source_type!r}; expected "
+        "'base64' or 'url'."
+    )
+
+
 def _openai_reject_native_only_top_level_fields(request_data: Any) -> None:
     """OpenAI chat providers may only convert known top-level request fields.
 
@@ -166,6 +189,7 @@ class AnthropicToOpenAIConverter:
         messages: list[Any],
         *,
         reasoning_replay: ReasoningReplayMode = ReasoningReplayMode.THINK_TAGS,
+        image_handling: ImageHandlingMode = ImageHandlingMode.REJECT,
     ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         pending: _PendingAfterTools | None = None
@@ -176,6 +200,21 @@ class AnthropicToOpenAIConverter:
             reasoning_content = _clean_reasoning_content(
                 getattr(msg, "reasoning_content", None)
             )
+
+            if role == "system":
+                # Mid-conversation system message (Claude Opus 4.8+). OpenAI Chat
+                # accepts role:"system" anywhere in the array; flatten list
+                # content to text so it survives the conversion intact.
+                if isinstance(content, str):
+                    system_text = content
+                else:
+                    system_text = "\n\n".join(
+                        get_block_attr(block, "text", "")
+                        for block in content
+                        if get_block_type(block) == "text"
+                    ).strip()
+                result.append({"role": "system", "content": system_text})
+                continue
 
             if role == "assistant" and isinstance(content, list):
                 if pending is not None and pending.needs_deferred():
@@ -246,19 +285,21 @@ class AnthropicToOpenAIConverter:
                             pending = None
                             result.extend(
                                 AnthropicToOpenAIConverter._convert_user_message(
-                                    content
+                                    content, image_handling=image_handling
                                 )
                             )
                         else:
                             pieces = AnthropicToOpenAIConverter._convert_user_message_with_injection(
-                                content, pending
+                                content, pending, image_handling=image_handling
                             )
                             result.extend(pieces["messages"])
                             if pieces["cleared_pending"]:
                                 pending = None
                     else:
                         result.extend(
-                            AnthropicToOpenAIConverter._convert_user_message(content)
+                            AnthropicToOpenAIConverter._convert_user_message(
+                                content, image_handling=image_handling
+                            )
                         )
             else:
                 if role == "user" and pending is not None and pending.needs_deferred():
@@ -409,36 +450,62 @@ class AnthropicToOpenAIConverter:
 
     @staticmethod
     def _convert_user_message_with_injection(
-        content: list[Any], pending: _PendingAfterTools
+        content: list[Any],
+        pending: _PendingAfterTools,
+        *,
+        image_handling: ImageHandlingMode = ImageHandlingMode.REJECT,
     ) -> dict[str, Any]:
         """Convert user list blocks, emitting deferred assistant after all tool results."""
         if not pending.needs_deferred() or not pending.remaining_tool_ids:
             return {
-                "messages": AnthropicToOpenAIConverter._convert_user_message(content),
+                "messages": AnthropicToOpenAIConverter._convert_user_message(
+                    content, image_handling=image_handling
+                ),
                 "cleared_pending": False,
             }
 
+        has_images = any(get_block_type(b) == "image" for b in content)
+        if has_images and image_handling == ImageHandlingMode.REJECT:
+            raise OpenAIConversionError(
+                "User message image blocks are not supported for OpenAI chat "
+                "conversion; use a vision-capable native Anthropic provider or "
+                "extend the converter."
+            )
+
         result: list[dict[str, Any]] = []
         text_parts: list[str] = []
+        image_parts: list[dict[str, Any]] = []
         cleared = False
 
-        def flush_text() -> None:
-            if text_parts:
+        def flush_user() -> None:
+            if not text_parts and not image_parts:
+                return
+            if image_parts:
+                parts: list[dict[str, Any]] = []
+                if text_parts:
+                    parts.append({"type": "text", "text": "\n".join(text_parts)})
+                parts.extend(image_parts)
+                result.append({"role": "user", "content": parts})
+            else:
                 result.append({"role": "user", "content": "\n".join(text_parts)})
-                text_parts.clear()
+            text_parts.clear()
+            image_parts.clear()
 
         for block in content:
             block_type = get_block_type(block)
             if block_type == "text":
                 text_parts.append(get_block_attr(block, "text", ""))
             elif block_type == "image":
-                raise OpenAIConversionError(
-                    "User message image blocks are not supported for OpenAI chat "
-                    "conversion; use a vision-capable native Anthropic provider or "
-                    "extend the converter."
-                )
+                if image_handling == ImageHandlingMode.CONVERT:
+                    image_parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": _anthropic_image_to_openai_url(block)},
+                        }
+                    )
+                # REJECT was already raised above when has_images is True.
             elif block_type == "tool_result":
-                flush_text()
+                flush_user()
                 tool_content = get_block_attr(block, "content", "")
                 serialized = _serialize_tool_result_content(tool_content)
                 tuid = get_block_attr(block, "tool_use_id")
@@ -463,12 +530,59 @@ class AnthropicToOpenAIConverter:
             else:
                 pass
 
-        flush_text()
+        flush_user()
         return {"messages": result, "cleared_pending": cleared}
 
     @staticmethod
-    def _convert_user_message(content: list[Any]) -> list[dict[str, Any]]:
+    def _convert_user_message(
+        content: list[Any],
+        *,
+        image_handling: ImageHandlingMode = ImageHandlingMode.REJECT,
+    ) -> list[dict[str, Any]]:
+        has_images = any(get_block_type(b) == "image" for b in content)
+        if has_images and image_handling == ImageHandlingMode.REJECT:
+            raise OpenAIConversionError(
+                "User message image blocks are not supported for OpenAI chat "
+                "conversion; use a vision-capable native Anthropic provider or "
+                "extend the converter."
+            )
+
         result: list[dict[str, Any]] = []
+        if has_images and image_handling == ImageHandlingMode.CONVERT:
+            parts: list[dict[str, Any]] = []
+
+            def flush_parts() -> None:
+                if parts:
+                    result.append({"role": "user", "content": list(parts)})
+                    parts.clear()
+
+            for block in content:
+                block_type = get_block_type(block)
+                if block_type == "text":
+                    text = get_block_attr(block, "text", "")
+                    if text:
+                        parts.append({"type": "text", "text": text})
+                elif block_type == "image":
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": _anthropic_image_to_openai_url(block)},
+                        }
+                    )
+                elif block_type == "tool_result":
+                    flush_parts()
+                    tool_content = get_block_attr(block, "content", "")
+                    serialized = _serialize_tool_result_content(tool_content)
+                    result.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": get_block_attr(block, "tool_use_id"),
+                            "content": serialized if serialized else "",
+                        }
+                    )
+            flush_parts()
+            return result
+
         text_parts: list[str] = []
 
         def flush_text() -> None:
@@ -481,12 +595,6 @@ class AnthropicToOpenAIConverter:
 
             if block_type == "text":
                 text_parts.append(get_block_attr(block, "text", ""))
-            elif block_type == "image":
-                raise OpenAIConversionError(
-                    "User message image blocks are not supported for OpenAI chat "
-                    "conversion; use a vision-capable native Anthropic provider or "
-                    "extend the converter."
-                )
             elif block_type == "tool_result":
                 flush_text()
                 tool_content = get_block_attr(block, "content", "")
@@ -555,12 +663,14 @@ def build_base_request_body(
     *,
     default_max_tokens: int | None = None,
     reasoning_replay: ReasoningReplayMode = ReasoningReplayMode.THINK_TAGS,
+    image_handling: ImageHandlingMode = ImageHandlingMode.REJECT,
 ) -> dict[str, Any]:
     """Build the common parts of an OpenAI-format request body."""
     _openai_reject_native_only_top_level_fields(request_data)
     messages = AnthropicToOpenAIConverter.convert_messages(
         request_data.messages,
         reasoning_replay=reasoning_replay,
+        image_handling=image_handling,
     )
 
     system = getattr(request_data, "system", None)
@@ -575,6 +685,12 @@ def build_base_request_body(
     set_if_not_none(body, "max_tokens", max_tokens or default_max_tokens)
     set_if_not_none(body, "temperature", getattr(request_data, "temperature", None))
     set_if_not_none(body, "top_p", getattr(request_data, "top_p", None))
+
+    output_config = getattr(request_data, "output_config", None)
+    if isinstance(output_config, dict):
+        effort = output_config.get("effort")
+        if isinstance(effort, str) and effort:
+            body["reasoning_effort"] = effort
 
     stop_sequences = getattr(request_data, "stop_sequences", None)
     if stop_sequences:

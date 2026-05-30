@@ -12,7 +12,7 @@ Use Claude Code CLI, VS Code, JetBrains ACP, or chat bots through your own Anthr
 [![Code style: Ruff](https://img.shields.io/badge/code%20formatting-ruff-f5a623.svg?style=for-the-badge)](https://github.com/astral-sh/ruff)
 [![Logging: Loguru](https://img.shields.io/badge/logging-loguru-4ecdc4.svg?style=for-the-badge)](https://github.com/Delgan/loguru)
 
-Free Claude Code routes Anthropic Messages API traffic from Claude Code to NVIDIA NIM, Kimi, Wafer, OpenRouter, DeepSeek, LM Studio, llama.cpp, or Ollama. It keeps Claude Code's client-side protocol stable while letting you choose free, paid, or local models.
+Free Claude Code routes Anthropic Messages API traffic from Claude Code to NVIDIA NIM, Kimi, Wafer, OpenRouter, DeepSeek, GitHub Copilot, LM Studio, llama.cpp, or Ollama. It keeps Claude Code's client-side protocol stable while letting you choose free, paid, or local models.
 
 [Quick Start](#quick-start) · [Local Admin UI](#local-admin-ui) · [Providers](#choose-a-provider) · [Clients](#connect-claude-code) · [Configuration](#configuration-reference) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
@@ -37,7 +37,7 @@ Free Claude Code routes Anthropic Messages API traffic from Claude Code to NVIDI
 ## What You Get
 
 - Drop-in proxy for Claude Code's Anthropic API calls.
-- Eight provider backends: NVIDIA NIM, Kimi, Wafer, OpenRouter, DeepSeek, LM Studio, llama.cpp, and Ollama.
+- Nine provider backends: NVIDIA NIM, Kimi, Wafer, OpenRouter, DeepSeek, GitHub Copilot, LM Studio, llama.cpp, and Ollama.
 - Per-model routing: send Opus, Sonnet, Haiku, and fallback traffic to different providers.
 - Native Claude Code `/model` picker support through the proxy's `/v1/models` endpoint (Claude Code must opt in to Gateway model discovery; see [Model Picker](#model-picker)).
 - Streaming, tool use, reasoning/thinking block handling, and local request optimizations.
@@ -100,7 +100,7 @@ Open the **Admin UI** URL from the terminal output.
 
 ### 5. Configure Provider And Model
 
-In the Admin UI, paste your provider key, set `MODEL`, then click **Validate** and **Apply**. Values are saved to `~/.config/free-claude-code/.env`.
+In the Admin UI, paste your provider key, set `MODEL`, set `ANTHROPIC_AUTH_TOKEN`, then click **Validate** and **Apply**. Values are saved to `~/.config/free-claude-code/.env`.
 
 ### 6. Run Claude Code
 
@@ -143,6 +143,7 @@ provider/lab/model
 | <img src="https://wafer.ai/favicon.ico" alt="" width="18" height="18">&nbsp;[Wafer](https://wafer.ai) | `wafer/...` | Anthropic Messages | `WAFER_API_KEY` | `https://pass.wafer.ai/v1` |
 | <img src="https://cdn.simpleicons.org/openrouter/6C47FF" alt="" width="18" height="18">&nbsp;OpenRouter | `open_router/...` | Anthropic Messages | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
 | <img src="https://cdn.simpleicons.org/deepseek/4D6BFF" alt="" width="18" height="18">&nbsp;DeepSeek | `deepseek/...` | Anthropic Messages | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic` |
+| <img src="https://cdn.simpleicons.org/githubcopilot/24292F" alt="" width="18" height="18">&nbsp;GitHub Copilot | `github_copilot/...` | OpenAI chat translation | OAuth device flow | `https://api.githubcopilot.com` |
 | <img src="https://github.com/lmstudio-ai.png?size=64" alt="" width="18" height="18">&nbsp;LM Studio | `lmstudio/...` | Anthropic Messages | none | `http://localhost:1234/v1` |
 | <img src="https://github.com/ggml-org.png?size=64" alt="" width="18" height="18">&nbsp;llama.cpp | `llamacpp/...` | Anthropic Messages | none | `http://localhost:8080/v1` |
 | <img src="https://github.com/ollama.png?size=64" alt="" width="18" height="18">&nbsp;Ollama | `ollama/...` | Anthropic Messages | none | `http://localhost:11434` |
@@ -229,6 +230,44 @@ MODEL="deepseek/deepseek-chat"
 ```
 
 This provider uses DeepSeek's Anthropic-compatible endpoint, not the OpenAI chat-completions endpoint.
+
+</details>
+
+<details>
+<summary><img src="https://cdn.simpleicons.org/githubcopilot/24292F" alt="" width="18" height="18">&nbsp;<b>GitHub Copilot</b></summary>
+
+GitHub Copilot does not issue static API keys. Authorization happens through the GitHub OAuth **device flow**: you authorize a GitHub OAuth App once, the proxy stores a long-lived GitHub token at `~/.config/free-claude-code/copilot.json`, and short-lived (~25 min) Copilot bearer tokens are minted on demand. You need an active Copilot subscription on the authorizing GitHub account.
+
+**1. Bring your own OAuth client_id.** Create a GitHub OAuth App (or reuse one) with **Device Flow enabled** (Settings → Developer settings → OAuth Apps → "Enable Device Flow"). Copy the client_id.
+
+**2. Set the client_id and run the login command.**
+
+PowerShell:
+
+```powershell
+$env:FCC_COPILOT_CLIENT_ID="<your-client-id>"
+fcc-copilot-login
+```
+
+Bash:
+
+```bash
+export FCC_COPILOT_CLIENT_ID="<your-client-id>"
+fcc-copilot-login
+```
+
+A browser window opens. Confirm the printed user code on github.com and click **Authorize**. The proxy saves your tokens to `~/.config/free-claude-code/copilot.json` (chmod 0600 on POSIX).
+
+**3. Configure the model and start the proxy.** In `~/.config/free-claude-code/.env`:
+
+```dotenv
+FCC_COPILOT_CLIENT_ID="<your-client-id>"
+MODEL="github_copilot/gpt-4o"
+```
+
+Then `free-claude-code`. Models supported by your Copilot subscription are listed at startup; common picks include `github_copilot/gpt-4o`, `github_copilot/claude-3.5-sonnet`, and `github_copilot/o1-mini`.
+
+**Re-authorize** any time by re-running `fcc-copilot-login` (e.g. if the token is revoked or your subscription changes). The proxy will return a clear `AuthenticationError` instructing you to do so.
 
 </details>
 
@@ -453,10 +492,14 @@ NVIDIA_NIM_API_KEY=""
 OPENROUTER_API_KEY=""
 DEEPSEEK_API_KEY=""
 WAFER_API_KEY=""
+KIMI_API_KEY=""
+FCC_COPILOT_CLIENT_ID=""
 LM_STUDIO_BASE_URL="http://localhost:1234/v1"
 LLAMACPP_BASE_URL="http://localhost:8080/v1"
 OLLAMA_BASE_URL="http://localhost:11434"
 ```
+
+GitHub Copilot has no static API key — set `FCC_COPILOT_CLIENT_ID` to your OAuth App's client_id and run `fcc-copilot-login` once.
 
 Proxy settings are per provider:
 
@@ -465,7 +508,9 @@ NVIDIA_NIM_PROXY=""
 OPENROUTER_PROXY=""
 LMSTUDIO_PROXY=""
 LLAMACPP_PROXY=""
+KIMI_PROXY=""
 WAFER_PROXY=""
+GITHUB_COPILOT_PROXY=""
 ```
 
 ### Rate Limits And Timeouts
@@ -550,7 +595,7 @@ Important pieces:
 
 - FastAPI exposes Anthropic-compatible routes such as `/v1/messages`, `/v1/messages/count_tokens`, and `/v1/models`.
 - Model routing resolves the Claude model name to `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU`, or `MODEL`.
-- NIM uses OpenAI chat streaming translated into Anthropic SSE.
+- NIM, Kimi, and GitHub Copilot use OpenAI chat streaming translated into Anthropic SSE.
 - Wafer, OpenRouter, DeepSeek, LM Studio, llama.cpp, and Ollama use Anthropic Messages style transports.
 - The proxy normalizes thinking blocks, tool calls, token usage metadata, and provider errors into the shape Claude Code expects.
 - Request optimizations answer trivial Claude Code probes locally to save latency and quota.

@@ -92,7 +92,9 @@ class SystemContent(_AnthropicBlockBase):
 # Message Types
 # =============================================================================
 class Message(BaseModel):
-    role: Literal["user", "assistant"]
+    # ``system`` supports mid-conversation system messages (Claude Opus 4.8+),
+    # which Claude Code may insert after a user turn in the messages array.
+    role: Literal["user", "assistant", "system"]
     content: (
         str
         | list[

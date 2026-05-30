@@ -1,8 +1,10 @@
 """Anthropic protocol helpers shared across API, providers, and integrations."""
 
 from .content import extract_text_from_content, get_block_attr, get_block_type
+from .context_overflow import is_context_overflow_error
 from .conversion import (
     AnthropicToOpenAIConverter,
+    ImageHandlingMode,
     OpenAIConversionError,
     ReasoningReplayMode,
     build_base_request_body,
@@ -26,6 +28,7 @@ __all__ = [
     "ContentChunk",
     "ContentType",
     "HeuristicToolParser",
+    "ImageHandlingMode",
     "OpenAIConversionError",
     "ReasoningReplayMode",
     "SSEBuilder",
@@ -39,6 +42,7 @@ __all__ = [
     "get_block_type",
     "get_token_count",
     "get_user_facing_error_message",
+    "is_context_overflow_error",
     "iter_provider_stream_error_sse_events",
     "map_stop_reason",
     "sanitize_native_messages_thinking_policy",

@@ -1054,6 +1054,21 @@ def provider_config_status(
     state = state or _load_value_state()
     statuses: list[dict[str, Any]] = []
     for provider_id, descriptor in PROVIDER_CATALOG.items():
+        if descriptor.credential_env is None and descriptor.static_credential is None:
+            # OAuth/dynamic-credential providers (e.g. github_copilot).
+            # The proxy can't see whether the user has logged in without
+            # importing the provider module; surface a neutral status and let
+            # the per-provider Test button (or login CLI) confirm.
+            statuses.append(
+                {
+                    "provider_id": provider_id,
+                    "kind": "oauth",
+                    "status": "unknown",
+                    "label": "Login required",
+                    "base_url": descriptor.default_base_url or "",
+                }
+            )
+            continue
         if descriptor.credential_env is None:
             base_url = ""
             if descriptor.base_url_attr is not None:

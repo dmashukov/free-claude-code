@@ -21,6 +21,7 @@ from core.anthropic import (
     SSEBuilder,
     ThinkTagParser,
     append_request_id,
+    is_context_overflow_error,
     map_stop_reason,
 )
 from providers.base import BaseProvider, ProviderConfig
@@ -105,12 +106,29 @@ class OpenAIChatTransport(BaseProvider):
         """Release HTTP client resources."""
         client = getattr(self, "_client", None)
         if client is not None:
-            await client.aclose()
+            await client.close()
 
     async def list_model_ids(self) -> frozenset[str]:
         """Return model ids from the provider's OpenAI-compatible models endpoint."""
-        payload = await self._client.models.list()
+        client = await self._client_for_request()
+        payload = await client.models.list()
         return extract_openai_model_ids(payload, provider_name=self._provider_name)
+
+    async def _resolve_request_headers(self) -> dict[str, str] | None:
+        """Hook for providers needing dynamic per-request auth headers (e.g. OAuth).
+
+        Default returns ``None`` (use the SDK's static ``Authorization`` header).
+        Subclasses returning a dict will have their headers merged via
+        :meth:`AsyncOpenAI.with_options` for that single request.
+        """
+        return None
+
+    async def _client_for_request(self) -> AsyncOpenAI:
+        """Return the OpenAI client to use for one request, with optional dynamic headers."""
+        headers = await self._resolve_request_headers()
+        if headers is None:
+            return self._client
+        return self._client.with_options(default_headers=headers)
 
     @abstractmethod
     def _build_request_body(
@@ -125,8 +143,31 @@ class OpenAIChatTransport(BaseProvider):
         return iter(())
 
     def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:
-        """Return a modified request body for one retry, or None."""
-        return None
+        """Return a modified request body for one retry, or None.
+
+        Default implementation handles upstream context-window overflows when
+        a fallback is configured via ``MODEL_CONTEXT_OVERFLOW_FALLBACKS``: the
+        retry body has its ``model`` swapped to the configured larger-context
+        model. Subclasses (e.g. NIM) override to layer additional 400-class
+        retries on top via ``super()._get_retry_request_body(error, body)``.
+        """
+        if not is_context_overflow_error(error):
+            return None
+        current_model = body.get("model")
+        if not isinstance(current_model, str):
+            return None
+        fallback = self._config.context_overflow_fallback_models.get(current_model)
+        if not fallback or fallback == current_model:
+            return None
+        retry_body = dict(body)
+        retry_body["model"] = fallback
+        logger.warning(
+            "{}_STREAM: retrying with context-overflow fallback model {!r} -> {!r}",
+            self._provider_name,
+            current_model,
+            fallback,
+        )
+        return retry_body
 
     def _prepare_create_body(self, body: dict[str, Any]) -> dict[str, Any]:
         """Return the body passed to the upstream OpenAI-compatible client."""
@@ -137,11 +178,19 @@ class OpenAIChatTransport(BaseProvider):
         return {}
 
     async def _create_stream(self, body: dict) -> tuple[Any, dict]:
-        """Create a streaming chat completion, optionally retrying once."""
+        """Create a streaming chat completion, optionally retrying once.
+
+        On retry the upstream-bound ``body`` dict is mutated in-place with the
+        retry's contents so callers (notably ``_stream_response_impl``) observe
+        the post-swap state even when the retry ultimately fails. This keeps
+        the deferred ``message_start`` event aligned with the model that was
+        actually attempted last.
+        """
         try:
             create_body = self._prepare_create_body(body)
+            client = await self._client_for_request()
             stream = await self._global_rate_limiter.execute_with_retry(
-                self._client.chat.completions.create, **create_body, stream=True
+                client.chat.completions.create, **create_body, stream=True
             )
             return stream, body
         except Exception as error:
@@ -149,11 +198,16 @@ class OpenAIChatTransport(BaseProvider):
             if retry_body is None:
                 raise
 
-            create_retry_body = self._prepare_create_body(retry_body)
+            # Reflect the retry body in the caller's reference so the failure
+            # path emits message_start with the post-swap model.
+            body.clear()
+            body.update(retry_body)
+            create_retry_body = self._prepare_create_body(body)
+            client = await self._client_for_request()
             stream = await self._global_rate_limiter.execute_with_retry(
-                self._client.chat.completions.create, **create_retry_body, stream=True
+                client.chat.completions.create, **create_retry_body, stream=True
             )
-            return stream, retry_body
+            return stream, body
 
     def _restore_aliased_tool_arguments(
         self, argument_json: str, aliases: dict[str, str]
@@ -362,7 +416,12 @@ class OpenAIChatTransport(BaseProvider):
             len(body.get("tools", [])),
         )
 
-        yield sse.message_start()
+        # Defer ``message_start`` until after :meth:`_create_stream` returns so a
+        # context-overflow retry that swaps ``body["model"]`` (see
+        # :meth:`_get_retry_request_body`) can re-emit message_start with the
+        # fallback model id. The error path below re-emits message_start before
+        # the error block when the upstream call fails outright.
+        message_start_sent = False
 
         think_parser = ThinkTagParser()
         heuristic_parser = HeuristicToolParser()
@@ -374,6 +433,12 @@ class OpenAIChatTransport(BaseProvider):
         async with self._global_rate_limiter.concurrency_slot():
             try:
                 stream, body = await self._create_stream(body)
+                # Reflect any retry-time model swap before flushing message_start.
+                final_model = body.get("model")
+                if isinstance(final_model, str) and final_model != sse.model:
+                    sse.model = final_model
+                yield sse.message_start()
+                message_start_sent = True
                 tool_argument_aliases = self._tool_argument_aliases(body)
                 async for chunk in stream:
                     if getattr(chunk, "usage", None):
@@ -469,6 +534,20 @@ class OpenAIChatTransport(BaseProvider):
                     type(e).__name__,
                     req_tag,
                 )
+                if not message_start_sent:
+                    # Upstream failed before we ever flushed message_start; emit
+                    # it now so the client sees a well-formed message lifecycle
+                    # (message_start -> error block -> message_delta/stop).
+                    # If a context-overflow retry mutated body["model"] before
+                    # the second attempt also failed, _create_stream has
+                    # already updated body in-place — reflect that here so the
+                    # message_start carries the model we actually attempted
+                    # last, not the original one.
+                    final_model = body.get("model")
+                    if isinstance(final_model, str) and final_model != sse.model:
+                        sse.model = final_model
+                    yield sse.message_start()
+                    message_start_sent = True
                 for event in sse.close_all_blocks():
                     yield event
                 if sse.blocks.has_emitted_tool_block():

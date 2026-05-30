@@ -123,15 +123,22 @@ function renderProviders(providerStatus) {
 
     const meta = document.createElement("div");
     meta.className = "provider-meta";
-    meta.textContent =
-      provider.kind === "local"
-        ? provider.base_url || "No local URL configured"
-        : provider.credential_env;
+    if (provider.kind === "local") {
+      meta.textContent = provider.base_url || "No local URL configured";
+    } else if (provider.kind === "oauth") {
+      meta.textContent = "Run `fcc-copilot-login` to authorize";
+    } else {
+      meta.textContent = provider.credential_env;
+    }
 
     const button = document.createElement("button");
     button.type = "button";
     button.className = "test-button";
-    button.textContent = provider.kind === "local" ? "Test" : "Refresh models";
+    if (provider.kind === "oauth") {
+      button.textContent = "Check login";
+    } else {
+      button.textContent = provider.kind === "local" ? "Test" : "Refresh models";
+    }
     button.addEventListener("click", () => testProvider(provider.provider_id, button));
 
     card.append(title, meta, button);

@@ -5,6 +5,7 @@ import pytest
 from api.models.anthropic import MessagesRequest
 from core.anthropic import (
     AnthropicToOpenAIConverter,
+    ImageHandlingMode,
     OpenAIConversionError,
     ReasoningReplayMode,
     build_base_request_body,
@@ -143,6 +144,30 @@ def test_convert_user_message_list_text():
     result = AnthropicToOpenAIConverter.convert_messages(messages)
     assert len(result) == 1
     assert result[0] == {"role": "user", "content": "Hello\nWorld"}
+
+
+def test_convert_mid_conversation_system_message_str():
+    """Mid-conversation system messages (Opus 4.8+) survive as role:system."""
+    messages = [
+        MockMessage("user", "hi"),
+        MockMessage("system", "Updated instructions."),
+    ]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result[-1] == {"role": "system", "content": "Updated instructions."}
+
+
+def test_convert_mid_conversation_system_message_list():
+    """A system message with list content is flattened to text."""
+    content = [
+        MockBlock(type="text", text="Rule 1"),
+        MockBlock(type="text", text="Rule 2"),
+    ]
+    messages = [
+        MockMessage("user", "hi"),
+        MockMessage("system", content),
+    ]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result[-1] == {"role": "system", "content": "Rule 1\n\nRule 2"}
 
 
 def test_convert_user_message_tool_result_str():
@@ -571,6 +596,143 @@ def test_convert_user_message_image_raises():
     messages = [MockMessage("user", content)]
     with pytest.raises(OpenAIConversionError):
         AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_user_message_image_url_passthrough_in_convert_mode():
+    """``image_handling=CONVERT`` translates URL images to OpenAI ``image_url`` parts."""
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/x"})
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, image_handling=ImageHandlingMode.CONVERT
+    )
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/x"},
+                }
+            ],
+        }
+    ]
+
+
+def test_convert_user_message_image_base64_to_data_url_in_convert_mode():
+    """``base64`` image sources become ``data:<media_type>;base64,...`` URLs."""
+    content = [
+        MockBlock(
+            type="image",
+            source={
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "AAAAB3NzaC1y",
+            },
+        )
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, image_handling=ImageHandlingMode.CONVERT
+    )
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,AAAAB3NzaC1y",
+                    },
+                }
+            ],
+        }
+    ]
+
+
+def test_convert_user_message_text_with_image_in_convert_mode():
+    """Mixed text + image becomes a parts list with text first, image after."""
+    content = [
+        MockBlock(type="text", text="What is this?"),
+        MockBlock(
+            type="image",
+            source={"type": "base64", "media_type": "image/jpeg", "data": "Zm9v"},
+        ),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, image_handling=ImageHandlingMode.CONVERT
+    )
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64,Zm9v"},
+                },
+            ],
+        }
+    ]
+
+
+def test_convert_user_message_text_only_unchanged_in_convert_mode():
+    """Without images, ``CONVERT`` mode still emits the legacy string-content shape."""
+    content = [MockBlock(type="text", text="Hello")]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, image_handling=ImageHandlingMode.CONVERT
+    )
+    assert result == [{"role": "user", "content": "Hello"}]
+
+
+def test_convert_user_message_image_unsupported_source_type_in_convert_mode():
+    """Unknown image source types raise ``OpenAIConversionError`` even in convert mode."""
+    content = [MockBlock(type="image", source={"type": "file_id", "file_id": "f_123"})]
+    messages = [MockMessage("user", content)]
+    with pytest.raises(OpenAIConversionError, match="Unsupported Anthropic image"):
+        AnthropicToOpenAIConverter.convert_messages(
+            messages, image_handling=ImageHandlingMode.CONVERT
+        )
+
+
+def test_convert_user_message_image_with_tool_result_in_convert_mode():
+    """Tool results stay as ``role:tool`` messages even when an image is present."""
+    content = [
+        MockBlock(type="text", text="Look at this:"),
+        MockBlock(
+            type="image",
+            source={"type": "base64", "media_type": "image/png", "data": "QQ=="},
+        ),
+        MockBlock(
+            type="tool_result",
+            tool_use_id="call_1",
+            content=[{"type": "text", "text": "ok"}],
+        ),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(
+        messages, image_handling=ImageHandlingMode.CONVERT
+    )
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Look at this:"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,QQ=="},
+                },
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "ok",
+        },
+    ]
 
 
 def test_convert_assistant_text_after_tool_use_splits_for_openai_chat():

@@ -52,7 +52,13 @@ class NvidiaNimProvider(OpenAIChatTransport):
         return nim_tool_argument_aliases_from_body(body)
 
     def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:
-        """Retry once with a downgraded body when NIM rejects a known field."""
+        """Retry once with a downgraded body when NIM rejects a known field.
+
+        NIM-specific 400-class hints (``reasoning_budget`` / ``chat_template`` /
+        ``reasoning_content``) are handled here; everything else (notably the
+        upstream context-window overflow path that is generic across providers)
+        delegates to :class:`OpenAIChatTransport._get_retry_request_body`.
+        """
         status_code = getattr(error, "status_code", None)
         if not isinstance(error, openai.BadRequestError) and status_code != 400:
             return None
@@ -88,4 +94,4 @@ class NvidiaNimProvider(OpenAIChatTransport):
             )
             return retry_body
 
-        return None
+        return super()._get_retry_request_body(error, body)
