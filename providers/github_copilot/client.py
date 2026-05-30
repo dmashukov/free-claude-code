@@ -8,7 +8,7 @@ from providers.base import ProviderConfig
 from providers.openai_compat import OpenAIChatTransport
 
 from .auth import CopilotTokenStore
-from .request import build_request_body
+from .request import build_request_body, clamp_reasoning_effort_for_body
 
 GITHUB_COPILOT_DEFAULT_BASE = "https://api.githubcopilot.com"
 
@@ -50,6 +50,21 @@ class GitHubCopilotProvider(OpenAIChatTransport):
             request,
             thinking_enabled=self._is_thinking_enabled(request, thinking_enabled),
         )
+
+    def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:
+        """Re-clamp ``reasoning_effort`` after a context-overflow model swap.
+
+        The base implementation swaps ``body["model"]`` to the configured
+        fallback. The fallback model may accept a different set of reasoning
+        efforts (e.g. ``claude-opus-4.7-xhigh`` -> ``claude-opus-4.8``, which
+        only accepts ``medium``), so the swapped body must be re-clamped or the
+        retry fails with a fresh 400 invalid_reasoning_effort.
+        """
+        retry_body = super()._get_retry_request_body(error, body)
+        if retry_body is None:
+            return None
+        clamp_reasoning_effort_for_body(retry_body)
+        return retry_body
 
     async def _resolve_request_headers(self) -> dict[str, str] | None:
         bearer = await self._token_store.get_copilot_bearer()

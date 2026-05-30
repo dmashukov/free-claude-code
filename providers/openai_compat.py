@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
+import openai
 from loguru import logger
 from openai import AsyncOpenAI
 
@@ -31,6 +32,30 @@ from providers.error_mapping import (
 )
 from providers.model_listing import extract_openai_model_ids
 from providers.rate_limit import GlobalRateLimiter
+
+
+def _is_reasoning_effort_rejection(error: Exception) -> bool:
+    """Return whether ``error`` is a 400 rejecting the ``reasoning_effort`` field.
+
+    Claude Code forwards ``output_config.effort`` to every OpenAI-chat upstream
+    as top-level ``reasoning_effort`` (see ``build_base_request_body``). Models
+    that do not support the field — or the specific value — answer with a 400
+    such as ``invalid_reasoning_effort`` or ``unknown field reasoning_effort``.
+    We detect those so the request can be retried once with the field dropped,
+    rather than surfacing a hard 400 for a request that worked before effort
+    forwarding existed.
+    """
+    status_code = getattr(error, "status_code", None)
+    if not isinstance(error, openai.BadRequestError) and status_code != 400:
+        return False
+    haystack = str(error).lower()
+    body = getattr(error, "body", None)
+    if body is not None:
+        try:
+            haystack = f"{haystack} {json.dumps(body, default=str).lower()}"
+        except TypeError, ValueError:
+            haystack = f"{haystack} {str(body).lower()}"
+    return "reasoning_effort" in haystack or "reasoning effort" in haystack
 
 
 def _iter_heuristic_tool_use_sse(
@@ -145,29 +170,47 @@ class OpenAIChatTransport(BaseProvider):
     def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:
         """Return a modified request body for one retry, or None.
 
-        Default implementation handles upstream context-window overflows when
-        a fallback is configured via ``MODEL_CONTEXT_OVERFLOW_FALLBACKS``: the
-        retry body has its ``model`` swapped to the configured larger-context
-        model. Subclasses (e.g. NIM) override to layer additional 400-class
-        retries on top via ``super()._get_retry_request_body(error, body)``.
+        Two generic 400-class retries are handled here for every OpenAI-chat
+        provider:
+
+        * Upstream context-window overflow when a fallback is configured via
+          ``MODEL_CONTEXT_OVERFLOW_FALLBACKS`` — the retry body has its
+          ``model`` swapped to the configured larger-context model.
+        * ``reasoning_effort`` rejection — Claude Code forwards
+          ``output_config.effort`` to all OpenAI-chat upstreams, but some models
+          reject the field (or value); the retry drops it.
+
+        Subclasses (e.g. NIM) override to layer additional 400-class retries on
+        top via ``super()._get_retry_request_body(error, body)``.
         """
-        if not is_context_overflow_error(error):
-            return None
-        current_model = body.get("model")
-        if not isinstance(current_model, str):
-            return None
-        fallback = self._config.context_overflow_fallback_models.get(current_model)
-        if not fallback or fallback == current_model:
-            return None
-        retry_body = dict(body)
-        retry_body["model"] = fallback
-        logger.warning(
-            "{}_STREAM: retrying with context-overflow fallback model {!r} -> {!r}",
-            self._provider_name,
-            current_model,
-            fallback,
-        )
-        return retry_body
+        if is_context_overflow_error(error):
+            current_model = body.get("model")
+            if not isinstance(current_model, str):
+                return None
+            fallback = self._config.context_overflow_fallback_models.get(current_model)
+            if not fallback or fallback == current_model:
+                return None
+            retry_body = dict(body)
+            retry_body["model"] = fallback
+            logger.warning(
+                "{}_STREAM: retrying with context-overflow fallback model {!r} -> {!r}",
+                self._provider_name,
+                current_model,
+                fallback,
+            )
+            return retry_body
+
+        if _is_reasoning_effort_rejection(error) and "reasoning_effort" in body:
+            retry_body = dict(body)
+            removed = retry_body.pop("reasoning_effort", None)
+            logger.warning(
+                "{}_STREAM: retrying without reasoning_effort={!r} after 400 error",
+                self._provider_name,
+                removed,
+            )
+            return retry_body
+
+        return None
 
     def _prepare_create_body(self, body: dict[str, Any]) -> dict[str, Any]:
         """Return the body passed to the upstream OpenAI-compatible client."""

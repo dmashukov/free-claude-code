@@ -245,3 +245,74 @@ def test_build_request_body_preserves_supported_effort_for_opus_4_8() -> None:
     body = build_request_body(request, thinking_enabled=False)
 
     assert body["reasoning_effort"] == "medium"
+
+
+def test_build_request_body_clamps_effort_for_opus_4_7() -> None:
+    """claude-opus-4.7 only accepts ``medium``; ``low``/``high`` must be clamped."""
+    for sent in ("low", "high", "xhigh"):
+        request = MessagesRequest.model_validate(
+            {
+                "model": "claude-opus-4.7",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": sent},
+            }
+        )
+
+        body = build_request_body(request, thinking_enabled=False)
+
+        assert body["reasoning_effort"] == "medium", sent
+
+
+def test_build_request_body_clamps_effort_for_opus_4_7_high_variant() -> None:
+    """claude-opus-4.7-high only accepts ``high``."""
+    request = MessagesRequest.model_validate(
+        {
+            "model": "claude-opus-4.7-high",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "low"},
+        }
+    )
+
+    body = build_request_body(request, thinking_enabled=False)
+
+    assert body["reasoning_effort"] == "high"
+
+
+def test_build_request_body_clamps_unknown_effort_toward_strongest() -> None:
+    """An unknown effort (e.g. ``max``) clamps to the strongest allowed tier.
+
+    A model allowing {low, xhigh} and a ``max`` request must pick ``xhigh``
+    (rank-nearest), not ``low`` (which the old alphabetical fallback returned).
+    """
+    from providers.github_copilot import request as copilot_request
+
+    body = {"model": "fake-model", "reasoning_effort": "max"}
+    original = copilot_request._MODEL_ALLOWED_EFFORTS
+    copilot_request._MODEL_ALLOWED_EFFORTS = {
+        "fake-model": frozenset({"low", "xhigh"})
+    }
+    try:
+        copilot_request.clamp_reasoning_effort_for_body(body)
+    finally:
+        copilot_request._MODEL_ALLOWED_EFFORTS = original
+
+    assert body["reasoning_effort"] == "xhigh"
+
+
+def test_unsupported_efforts_are_clamped_not_dropped_for_listed_models() -> None:
+    """Every effort Claude Code may send is clamped to an allowed value."""
+    for sent in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        request = MessagesRequest.model_validate(
+            {
+                "model": "claude-opus-4.8",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": sent},
+            }
+        )
+
+        body = build_request_body(request, thinking_enabled=False)
+
+        assert body["reasoning_effort"] == "medium", sent

@@ -264,3 +264,63 @@ async def test_overflow_retry_failure_surfaces_user_facing_error():
     assert _parse_message_start_models(events) == ["claude-opus-4.7-max"]
     assert "Invalid request sent to provider" in text
     assert "event: message_stop" in text
+
+
+def _reasoning_effort_error() -> openai.BadRequestError:
+    body = {
+        "error": {
+            "message": "invalid reasoning_effort: 'xhigh' is not supported",
+            "code": "invalid_reasoning_effort",
+        }
+    }
+    response = Response(
+        status_code=400, request=Request("POST", "https://upstream.example/v1/chat")
+    )
+    return openai.BadRequestError("bad effort", response=response, body=body)
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_without_reasoning_effort_on_rejection():
+    """A 400 rejecting ``reasoning_effort`` retries once with the field dropped.
+
+    Claude Code forwards ``output_config.effort`` to every OpenAI-chat upstream;
+    models that do not support the field/value (kimi, NIM, Copilot) must not hard
+    fail — the base transport drops the field and retries.
+    """
+    provider = _provider_with_fallback({})  # no overflow fallback needed
+    req = _MockRequest(model="z-ai/glm4.7")
+
+    sent_efforts: list[object] = []
+
+    async def _capture(*args, **kwargs):
+        sent_efforts.append(kwargs.get("reasoning_effort", "<<absent>>"))
+        if len(sent_efforts) == 1:
+            raise _reasoning_effort_error()
+        return _ok_stream("answer")
+
+    with (
+        patch.object(
+            provider._client.chat.completions, "create", new_callable=AsyncMock
+        ) as mock_create,
+        patch.object(
+            provider,
+            "_build_request_body",
+            return_value={
+                "model": "z-ai/glm4.7",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "xhigh",
+            },
+        ),
+    ):
+        mock_create.side_effect = _capture
+        events = [e async for e in provider.stream_response(req)]
+
+    assert mock_create.await_count == 2
+    # First attempt carried the effort; retry dropped it entirely.
+    assert sent_efforts[0] == "xhigh"
+    assert sent_efforts[1] == "<<absent>>"
+
+    text = "".join(events)
+    assert "event: error" not in text
+    assert "answer" in text
+    assert "event: message_stop" in text

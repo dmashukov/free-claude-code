@@ -32,8 +32,12 @@ TokenCounter = Callable[[list[Any], str | list[Any] | None, list[Any] | None], i
 
 ProviderGetter = Callable[[str], BaseProvider]
 
-# Providers that use ``/chat/completions`` + Anthropic-to-OpenAI conversion (not native Messages).
-_OPENAI_CHAT_UPSTREAM_IDS = frozenset({"nvidia_nim"})
+# Providers that use ``/chat/completions`` + Anthropic-to-OpenAI conversion (not
+# native Messages). These upstreams cannot execute Anthropic server tools
+# (web_search / web_fetch), so a request carrying one is rejected up front with a
+# clear error instead of failing opaquely mid-conversion. Keep in sync with the
+# ``OpenAIChatTransport`` subclasses in ``providers/``.
+_OPENAI_CHAT_UPSTREAM_IDS = frozenset({"nvidia_nim", "kimi", "github_copilot"})
 
 
 def anthropic_sse_streaming_response(
