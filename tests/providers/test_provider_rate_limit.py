@@ -279,6 +279,53 @@ class TestProviderRateLimiter:
         assert call_count == 2
 
     @pytest.mark.asyncio
+    async def test_execute_with_retry_succeeds_on_connection_error(self):
+        """Transient connection error (e.g. DNS getaddrinfo) then success returns result."""
+        import httpx
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise httpx.ConnectError("[Errno 11001] getaddrinfo failed")
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_connection_error_exhausts(self):
+        """APIConnectionError raised on every attempt is re-raised after retries."""
+        import httpx
+        import openai
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        call_count = 0
+
+        async def always_fail():
+            nonlocal call_count
+            call_count += 1
+            raise openai.APIConnectionError(
+                request=httpx.Request("POST", "http://x")
+            )
+
+        with pytest.raises(openai.APIConnectionError):
+            await limiter.execute_with_retry(
+                always_fail, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+            )
+        assert call_count == 3
+
+    @pytest.mark.asyncio
     async def test_max_concurrency_zero_raises(self):
         """max_concurrency <= 0 raises ValueError."""
         GlobalRateLimiter.reset_instance()

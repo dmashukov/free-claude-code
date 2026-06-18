@@ -206,7 +206,11 @@ class GlobalRateLimiter:
         """Execute an async callable with rate limiting and retry on 429.
 
         Waits for the proactive limiter before each attempt. On 429, applies
-        exponential backoff with jitter before retrying.
+        exponential backoff with jitter before retrying. Transient connection
+        failures (DNS lookup failures such as ``[Errno 11001] getaddrinfo
+        failed``, refused/reset connections, connect timeouts) are also retried:
+        the request never reached the upstream, so re-issuing it is safe and
+        these blips typically self-recover within a few seconds.
 
         Args:
             fn: Async callable to execute.
@@ -228,6 +232,25 @@ class GlobalRateLimiter:
 
             try:
                 return await fn(*args, **kwargs)
+            except (openai.APIConnectionError, httpx.ConnectError) as e:
+                # Connection never established (DNS failure, refused/reset,
+                # connect timeout). Safe to retry since no request was sent.
+                last_exc = e
+                if attempt >= max_retries:
+                    logger.warning(
+                        f"Connection retry exhausted after {max_retries} retries: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    break
+
+                delay = min(base_delay * (2**attempt), max_delay)
+                delay += random.uniform(0, jitter)
+                logger.warning(
+                    f"Upstream connection error ({type(e).__name__}: {e}), "
+                    f"attempt {attempt + 1}/{max_retries + 1}. "
+                    f"Retrying in {delay:.1f}s..."
+                )
+                await asyncio.sleep(delay)
             except openai.RateLimitError as e:
                 last_exc = e
                 if attempt >= max_retries:
